@@ -79,6 +79,8 @@ Lägg till, ändra eller ta bort rader i `hex_standardiserade_roller` för att s
 
 `gs_r_` och `gs_w_` får autogenererade lösenord sparade i `hex_rolluppgifter` och ingår i `hex_geoserver_roller` för pg_hba.conf-matchning. `r_` och `w_` är NOLOGIN och ingår aldrig i `hex_geoserver_roller`.
 
+`+hex_geoserver_roller` i `pg_hba.conf` matchar även **indirekta** medlemmar. Den som blir medlem i ett `gs_`-konto blir därför medlem i gruppen, och läses raden före raden som autentiserar personer (t.ex. `sspi`) kräver servern lösenord av dem. `gs_`-kontona ska därför aldrig ha medlemmar – `hex_underhall()` tar bort sådana medlemskap och varnar för andra indirekta medlemmar. Se [docs/02](docs/02_lagg-till-databasanvandare.md#tjänstekontona-får-aldrig-ha-medlemmar).
+
 ### 4. **Automatisk GeoServer-publicering och rensning**
 Lyssnaren hanterar två livscykelhändelser automatiskt via `pg_notify`:
 
@@ -509,8 +511,9 @@ installationen går igenom, `CREATE SCHEMA` fungerar och `r_`/`w_` skapas som
 vanligt — bara GeoServer-tjänstekontona uteblir, med en `WARNING` som är lätt
 att missa.
 *Åtgärd:* `CREATE EXTENSION pgcrypto;` innan installationen. Är skadan redan
-skedd räcker det inte med `hex_underhall()` — rollerna skapas bara vid
-`CREATE SCHEMA`, så berörda scheman måste tas bort och skapas om.
+skedd: installera `pgcrypto` och kör `hex_underhall()` som superanvändare
+(eller `install_hex.py --upgrade`). Underhållet skapar saknade tjänstekonton.
+Körs det av ägarrollen hoppas de över med en varning – se `hex_underhall()`.
 
 ## Detaljerad funktionsbeskrivning
 
@@ -842,7 +845,7 @@ SELECT * FROM public.hex_underhall();
 | `afvaktande_geometri` | Slutför FME-tvåsteget för tabeller som har `geom` men står kvar i `hex_afvaktande_geometri` (GiST-index, geometrivalidering, historik) |
 | `historiksynk` | `hex_synka_historik()` på varje tabell med historik — saknade kolumner, typkonflikter och QA-triggern |
 | rollstruktur | De fyra rollerna per schema, och invarianten att `r_`/`w_` är NOLOGIN |
-| `hex_geoserver_roller` | Gruppmedlemskap för LOGIN-tjänstekonton (pg_hba.conf-matchning) |
+| `hex_geoserver_roller` | Gruppmedlemskap för LOGIN-tjänstekonton (pg_hba.conf-matchning). Tar bort medlemskap *i* tjänstekontona (`medlem borttagen ur tjänstekontot: <roll>`) och varnar för övriga inloggningsroller som är indirekta medlemmar i gruppen |
 | schemabehörigheter | GRANT om per roll och schema, samt `arvs_fran` |
 | `ägarskap_schema` | Hex-scheman som ägs av fel roll |
 | `ägarskap_objekt` | Tabeller, vyer, sekvenser, främmande tabeller och funktioner som ägs av fel roll |
@@ -858,9 +861,15 @@ Schemabehörigheterna jämför ACL:erna före och efter och rapporterar
 GeoServer-notifieringen skickas vid varje körning och sammanfattas på en egen
 rad (`GeoServer-notifiering skickad för N schema(n).`).
 
-> `hex_underhall()` skapar **inte** roller för ett schema som aldrig fick dem —
-> `gs_r_`/`gs_w_` skapas bara vid `CREATE SCHEMA`. Se *Vanliga fel vid manuell
-> installation* för det fallet.
+> **Körs av ägarrollen eller av superanvändare.** Underhållet skapar saknade
+> roller för befintliga scheman, men tjänstekonton (`gs_r_`/`gs_w_`) skapas
+> bara när det körs av en superanvändare. Skapar ägarrollen ett konto med
+> `CREATEROLE` får den på PostgreSQL 16+ ett automatiskt medlemskap i kontot
+> som den inte själv kan återkalla – och blir därmed indirekt medlem i
+> `hex_geoserver_roller`. Körs underhållet av ägarrollen rapporteras saknade
+> konton och åtgärder som kräver superanvändare som rader vars `atgard`
+> börjar med `VARNING:`; resten av underhållet körs som vanligt. Installern
+> kör alltid som superanvändare.
 
 #### `hex_tillampa_grupprattigheter()`
 **Syfte**: Tillämpar mappningarna i `hex_grupprattigheter` — ger varje
@@ -868,6 +877,12 @@ AD-grupproll medlemskap i den Hex-roll den är mappad mot.
 
 **`SECURITY DEFINER`** med låst `search_path`, så att en DBA utan
 superuser-rättigheter kan köra den.
+
+**Avvisar tjänstekonton**: en rad vars `hex_roll` är en LOGIN-roll, har
+`kan_logga_in = true` i `hex_rolluppgifter` eller är medlem i
+`hex_geoserver_roller` beviljas inte. Den ger en `WARNING` och räknas i
+`fel`. AD-gruppen skulle annars bli indirekt medlem i `hex_geoserver_roller`.
+Mappa mot `r_`/`w_` i stället – det är dem tjänstekontona ärver från.
 
 **Användning**: körs manuellt efter ändringar i `hex_grupprattigheter`. Se
 [docs/02_lagg-till-databasanvandare.md](docs/02_lagg-till-databasanvandare.md).

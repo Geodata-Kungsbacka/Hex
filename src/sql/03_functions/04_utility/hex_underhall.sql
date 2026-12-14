@@ -94,7 +94,11 @@ AS $BODY$
  *
  *   hex_geoserver_roller Säkerställer att gs_*-roller (kan_logga_in=true i
  *   (rollmedlemskap)     hex_rolluppgifter) är i hex_geoserver_roller.
- *                        Tar bort NOLOGIN-roller som felaktigt hamnat där.
+ *                        Tar bort NOLOGIN-roller som felaktigt hamnat där,
+ *                        och alla medlemskap I tjänstekontona (de gör
+ *                        medlemmen till indirekt medlem i gruppen och
+ *                        pg_hba.conf-raden för den). Varnar för övriga
+ *                        inloggningsroller som är indirekta medlemmar.
  *
  *   schemabehörigheter   Kör hex_tilldela_rollrattigheter för roller utan
  *                        arvs_fran (NOLOGIN-rollerna) och säkerställer GRANT
@@ -129,6 +133,13 @@ AS $BODY$
  *                        'registrerad: SRID N', 'avregistrerad' eller
  *                        'redan finns'.
  *
+ * Får köras av hex_systemagare() såväl som av en superanvändare. Tjänstekonton
+ * skapas dock bara av en superanvändare: skapas de av ägarrollen med CREATEROLE
+ * får den på PostgreSQL 16+ ett automatiskt medlemskap i kontot som den inte
+ * själv kan återkalla. Åtgärder som kräver mer än ägarrollens rättigheter
+ * rapporteras som rader vars atgard börjar med 'VARNING:' (och som WARNING)
+ * i stället för att avbryta underhållet.
+ *
  * Funktionen är idempotent – befintliga triggers och rättigheter rörs inte
  * i onödan. Returnerar en rad per undersökt åtgärd med resultatet, t.ex.
  * 'skapad'/'beviljad'/'uppdaterade' eller 'redan finns'. Åtgärden
@@ -150,6 +161,7 @@ DECLARE
     acl_fore           text;
     acl_efter          text;
     generated_password text;
+    ar_superanvandare  boolean;
     antal_andringar    integer;
 BEGIN
     -- Bygg regex från hex_standardiserade_skyddsnivaer en gång.
@@ -158,6 +170,13 @@ BEGIN
     SELECT '^(' || string_agg(prefix, '|') || ')_'
     INTO   schema_regex
     FROM   public.hex_standardiserade_skyddsnivaer;
+
+    -- Avgör en gång om anroparen är superanvändare. Underhållet får köras av
+    -- hex_systemagare(), men tjänstekonton (gs_*) skapas bara av en
+    -- superanvändare, och de åtgärder på dem som kräver mer än ägarrollens
+    -- rättigheter rapporteras som varning i stället för att avbryta – se steg
+    -- 5 och 6.
+    SELECT rolsuper INTO ar_superanvandare FROM pg_roles WHERE rolname = current_user;
 
     -- -------------------------------------------------------------------------
     -- 0. Ägarskapsöverföring
@@ -907,89 +926,117 @@ BEGIN
                     arvs_rollnamn := NULL;
                 END IF;
 
-                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = rollnamn_full) THEN
-                    -- Fall a: saknas helt
-                    generated_password := encode(gen_random_bytes(18), 'base64');
-                    EXECUTE format('CREATE ROLE %I WITH LOGIN PASSWORD %L',
-                        rollnamn_full, generated_password);
-                    EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I',
-                        current_database(), rollnamn_full);
-                    EXECUTE format('GRANT hex_geoserver_roller TO %I', rollnamn_full);
-                    IF arvs_rollnamn IS NOT NULL AND EXISTS (
-                        SELECT 1 FROM pg_roles WHERE rolname = arvs_rollnamn
-                    ) THEN
-                        EXECUTE format('GRANT %I TO %I', arvs_rollnamn, rollnamn_full);
-                    END IF;
-                    INSERT INTO public.hex_rolluppgifter (rollnamn, losenord, kan_logga_in)
-                    VALUES (rollnamn_full, generated_password, true)
-                    ON CONFLICT (rollnamn) DO UPDATE
-                        SET losenord = EXCLUDED.losenord, kan_logga_in = true, skapad_tidpunkt = now();
-                    atgard := 'LOGIN-tjänstekonto skapad';
+                -- Tjänstekontona kräver rättigheter som hex_systemagare() normalt
+                -- saknar (ADMIN OPTION på kontot och på hex_geoserver_roller). Körs
+                -- underhållet av ägarrollen ska det inte avbrytas för det: åtgärden
+                -- rullas tillbaka för just den här rollen och rapporteras som varning.
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = rollnamn_full)
+                       AND NOT ar_superanvandare THEN
+                        -- Fall a utan superanvändare: skapa INTE rollen. PostgreSQL 16+
+                        -- ger den som skapar en roll med CREATEROLE ett automatiskt
+                        -- medlemskap (ADMIN OPTION, beviljat av bootstrap-superanvändaren)
+                        -- som skaparen inte själv kan återkalla. För ett tjänstekonto i
+                        -- hex_geoserver_roller blir skaparen – t.ex. hex_systemagare() –
+                        -- då indirekt medlem i gruppen, och pg_hba.conf-raden för
+                        -- +hex_geoserver_roller börjar matcha alla dess medlemmar.
+                        atgard := format(
+                            'VARNING: tjänstekontot saknas och skapas bara när underhållet '
+                            'körs av en superanvändare (t.ex. via install_hex.py), inte av %s',
+                            current_user);
+                        RAISE WARNING '[hex_underhall] %: %', rollnamn_full, atgard;
 
-                ELSIF NOT EXISTS (
-                    SELECT 1 FROM public.hex_rolluppgifter
-                    WHERE rollnamn = rollnamn_full AND kan_logga_in = true
-                ) THEN
-                    -- Fall b: finns som LOGIN men saknar uppgifter – backfyll
-                    generated_password := encode(gen_random_bytes(18), 'base64');
-                    EXECUTE format('ALTER ROLE %I WITH PASSWORD %L',
-                        rollnamn_full, generated_password);
-                    INSERT INTO public.hex_rolluppgifter (rollnamn, losenord, kan_logga_in)
-                    VALUES (rollnamn_full, generated_password, true)
-                    ON CONFLICT (rollnamn) DO UPDATE
-                        SET losenord = EXCLUDED.losenord, kan_logga_in = true, skapad_tidpunkt = now();
-                    -- Säkerställ hex_geoserver_roller
-                    IF NOT EXISTS (
-                        SELECT 1 FROM pg_auth_members am
-                        JOIN pg_roles grp ON grp.oid = am.roleid
-                        JOIN pg_roles mem ON mem.oid = am.member
-                        WHERE grp.rolname = 'hex_geoserver_roller'
-                          AND mem.rolname = rollnamn_full
-                    ) THEN
+                    ELSIF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = rollnamn_full) THEN
+                        -- Fall a: saknas helt
+                        generated_password := encode(gen_random_bytes(18), 'base64');
+                        EXECUTE format('CREATE ROLE %I WITH LOGIN PASSWORD %L',
+                            rollnamn_full, generated_password);
+                        EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I',
+                            current_database(), rollnamn_full);
                         EXECUTE format('GRANT hex_geoserver_roller TO %I', rollnamn_full);
-                    END IF;
-                    -- Säkerställ arvs_fran
-                    IF arvs_rollnamn IS NOT NULL AND EXISTS (
-                        SELECT 1 FROM pg_roles WHERE rolname = arvs_rollnamn
+                        IF arvs_rollnamn IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM pg_roles WHERE rolname = arvs_rollnamn
+                        ) THEN
+                            EXECUTE format('GRANT %I TO %I', arvs_rollnamn, rollnamn_full);
+                        END IF;
+                        INSERT INTO public.hex_rolluppgifter (rollnamn, losenord, kan_logga_in)
+                        VALUES (rollnamn_full, generated_password, true)
+                        ON CONFLICT (rollnamn) DO UPDATE
+                            SET losenord = EXCLUDED.losenord, kan_logga_in = true, skapad_tidpunkt = now();
+                        atgard := 'LOGIN-tjänstekonto skapad';
+
+                    ELSIF NOT EXISTS (
+                        SELECT 1 FROM public.hex_rolluppgifter
+                        WHERE rollnamn = rollnamn_full AND kan_logga_in = true
                     ) THEN
+                        -- Fall b: finns som LOGIN men saknar uppgifter – backfyll
+                        generated_password := encode(gen_random_bytes(18), 'base64');
+                        EXECUTE format('ALTER ROLE %I WITH PASSWORD %L',
+                            rollnamn_full, generated_password);
+                        INSERT INTO public.hex_rolluppgifter (rollnamn, losenord, kan_logga_in)
+                        VALUES (rollnamn_full, generated_password, true)
+                        ON CONFLICT (rollnamn) DO UPDATE
+                            SET losenord = EXCLUDED.losenord, kan_logga_in = true, skapad_tidpunkt = now();
+                        -- Säkerställ hex_geoserver_roller
                         IF NOT EXISTS (
                             SELECT 1 FROM pg_auth_members am
                             JOIN pg_roles grp ON grp.oid = am.roleid
                             JOIN pg_roles mem ON mem.oid = am.member
-                            WHERE grp.rolname = arvs_rollnamn
+                            WHERE grp.rolname = 'hex_geoserver_roller'
                               AND mem.rolname = rollnamn_full
                         ) THEN
-                            EXECUTE format('GRANT %I TO %I', arvs_rollnamn, rollnamn_full);
+                            EXECUTE format('GRANT hex_geoserver_roller TO %I', rollnamn_full);
                         END IF;
-                    END IF;
-                    atgard := 'lösenord backfyllt';
+                        -- Säkerställ arvs_fran
+                        IF arvs_rollnamn IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM pg_roles WHERE rolname = arvs_rollnamn
+                        ) THEN
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_auth_members am
+                                JOIN pg_roles grp ON grp.oid = am.roleid
+                                JOIN pg_roles mem ON mem.oid = am.member
+                                WHERE grp.rolname = arvs_rollnamn
+                                  AND mem.rolname = rollnamn_full
+                            ) THEN
+                                EXECUTE format('GRANT %I TO %I', arvs_rollnamn, rollnamn_full);
+                            END IF;
+                        END IF;
+                        atgard := 'lösenord backfyllt';
 
-                ELSE
-                    -- Fall c: allt korrekt – säkerställ ändå hex_geoserver_roller och arvs_fran
-                    IF NOT EXISTS (
-                        SELECT 1 FROM pg_auth_members am
-                        JOIN pg_roles grp ON grp.oid = am.roleid
-                        JOIN pg_roles mem ON mem.oid = am.member
-                        WHERE grp.rolname = 'hex_geoserver_roller'
-                          AND mem.rolname = rollnamn_full
-                    ) THEN
-                        EXECUTE format('GRANT hex_geoserver_roller TO %I', rollnamn_full);
-                    END IF;
-                    IF arvs_rollnamn IS NOT NULL AND EXISTS (
-                        SELECT 1 FROM pg_roles WHERE rolname = arvs_rollnamn
-                    ) THEN
+                    ELSE
+                        -- Fall c: allt korrekt – säkerställ ändå hex_geoserver_roller och arvs_fran
                         IF NOT EXISTS (
                             SELECT 1 FROM pg_auth_members am
                             JOIN pg_roles grp ON grp.oid = am.roleid
                             JOIN pg_roles mem ON mem.oid = am.member
-                            WHERE grp.rolname = arvs_rollnamn
+                            WHERE grp.rolname = 'hex_geoserver_roller'
                               AND mem.rolname = rollnamn_full
                         ) THEN
-                            EXECUTE format('GRANT %I TO %I', arvs_rollnamn, rollnamn_full);
+                            EXECUTE format('GRANT hex_geoserver_roller TO %I', rollnamn_full);
                         END IF;
+                        IF arvs_rollnamn IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM pg_roles WHERE rolname = arvs_rollnamn
+                        ) THEN
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_auth_members am
+                                JOIN pg_roles grp ON grp.oid = am.roleid
+                                JOIN pg_roles mem ON mem.oid = am.member
+                                WHERE grp.rolname = arvs_rollnamn
+                                  AND mem.rolname = rollnamn_full
+                            ) THEN
+                                EXECUTE format('GRANT %I TO %I', arvs_rollnamn, rollnamn_full);
+                            END IF;
+                        END IF;
+                        atgard := 'redan korrekt';
                     END IF;
-                    atgard := 'redan korrekt';
-                END IF;
+                EXCEPTION
+                    WHEN insufficient_privilege THEN
+                        atgard := format(
+                            'VARNING: kunde inte reparera tjänstekontot som %s (%s) – '
+                            'kör underhållet som superanvändare',
+                            current_user, SQLERRM);
+                        RAISE WARNING '[hex_underhall] %: %', rollnamn_full, atgard;
+                END;
             END IF;
 
             RETURN NEXT;
@@ -1023,8 +1070,17 @@ BEGIN
             WHERE  grp.rolname = 'hex_geoserver_roller'
               AND  mem.rolname = r.s
         ) THEN
-            EXECUTE format('GRANT hex_geoserver_roller TO %I', r.s);
-            atgard := 'beviljad';
+            BEGIN
+                EXECUTE format('GRANT hex_geoserver_roller TO %I', r.s);
+                atgard := 'beviljad';
+            EXCEPTION
+                WHEN insufficient_privilege THEN
+                    atgard := format(
+                        'VARNING: kunde inte bevilja hex_geoserver_roller som %s (%s) – '
+                        'kör underhållet som superanvändare',
+                        current_user, SQLERRM);
+                    RAISE WARNING '[hex_underhall] %: %', r.s, atgard;
+            END;
         ELSE
             atgard := 'redan finns';
         END IF;
@@ -1046,11 +1102,108 @@ BEGIN
                )
         ORDER BY hru.rollnamn
     LOOP
-        EXECUTE format('REVOKE hex_geoserver_roller FROM %I', r.s);
         schema_namn  := '-';
         tabell_namn  := r.s;
         trigger_namn := 'hex_geoserver_roller (rollmedlemskap)';
-        atgard       := 'NOLOGIN-roll borttagen ur hex_geoserver_roller';
+        BEGIN
+            EXECUTE format('REVOKE hex_geoserver_roller FROM %I', r.s);
+            atgard := 'NOLOGIN-roll borttagen ur hex_geoserver_roller';
+        EXCEPTION
+            WHEN insufficient_privilege THEN
+                atgard := format(
+                    'VARNING: NOLOGIN-rollen ligger i hex_geoserver_roller men kunde inte '
+                    'tas bort som %s (%s) – kör underhållet som superanvändare',
+                    current_user, SQLERRM);
+                RAISE WARNING '[hex_underhall] %: %', r.s, atgard;
+        END;
+        RETURN NEXT;
+    END LOOP;
+
+    -- 6c. Ta bort medlemskap I tjänstekontona.
+    --     Ett tjänstekonto (kan_logga_in=true) ligger i hex_geoserver_roller,
+    --     så varje roll som är medlem i kontot blir indirekt medlem i gruppen.
+    --     pg_hba.conf-raden för +hex_geoserver_roller matchar indirekta
+    --     medlemmar, och läses den före raden som autentiserar personer (t.ex.
+    --     sspi) kräver servern lösenord av dem – de blir utelåsta. Typfallet är
+    --     hex_systemagare(): skapar den ett konto med CREATEROLE får den på
+    --     PostgreSQL 16+ ett automatiskt medlemskap (ADMIN OPTION, beviljat av
+    --     bootstrap-superanvändaren), och alla dess medlemmar följer med.
+    --
+    --     Tjänstekontona är systeminterna och ska aldrig ha medlemmar; arvet går
+    --     åt andra hållet (kontot är medlem i r_/w_). Invariant, inte migrering:
+    --     tillståndet kan uppstå igen genom en manuell GRANT eller CREATE ROLE.
+    FOR r IN
+        SELECT konto.rolname   AS konto,
+               medlem.rolname  AS medlem,
+               beviljare.rolname AS beviljare
+        FROM   pg_auth_members am
+        JOIN   pg_roles konto     ON konto.oid     = am.roleid
+        JOIN   pg_roles medlem    ON medlem.oid    = am.member
+        JOIN   pg_roles beviljare ON beviljare.oid = am.grantor
+        WHERE  konto.rolname IN (SELECT hru.rollnamn FROM public.hex_rolluppgifter hru
+                                 WHERE hru.kan_logga_in)
+        ORDER BY 1, 2, 3
+    LOOP
+        schema_namn  := '-';
+        tabell_namn  := r.konto;
+        trigger_namn := 'hex_geoserver_roller (rollmedlemskap)';
+        BEGIN
+            -- GRANTED BY krävs: på PostgreSQL 16+ återkallar REVOKE annars bara
+            -- den anropandes egna grant, och det automatiska medlemskapet är
+            -- beviljat av bootstrap-superanvändaren. CASCADE tar med grants som
+            -- medlemmen i sin tur gjort med sin ADMIN OPTION.
+            EXECUTE format('REVOKE %I FROM %I GRANTED BY %I CASCADE',
+                r.konto, r.medlem, r.beviljare);
+            atgard := format('medlem borttagen ur tjänstekontot: %s', r.medlem);
+        EXCEPTION
+            WHEN insufficient_privilege THEN
+                atgard := format(
+                    'VARNING: %s är medlem i tjänstekontot och därmed i hex_geoserver_roller, '
+                    'men kunde inte tas bort som %s – kör som superanvändare: '
+                    'REVOKE %I FROM %I GRANTED BY %I;',
+                    r.medlem, current_user, r.konto, r.medlem, r.beviljare);
+                RAISE WARNING '[hex_underhall] %: %', r.konto, atgard;
+        END;
+        RETURN NEXT;
+    END LOOP;
+
+    -- 6d. Varna för övriga inloggningsroller som är INDIREKTA medlemmar i
+    --     hex_geoserver_roller via roller som Hex inte hanterar (t.ex. en
+    --     AD-grupp eller ett eget konto som DBA:n lagt i gruppen). Hex vet inte
+    --     om medlemskapet är avsiktligt och tar därför inte bort det, men
+    --     pg_hba.conf-raden för +hex_geoserver_roller matchar rollen och kan
+    --     låsa ute den. Direkta medlemmar som kan logga in rapporteras inte –
+    --     det är det avsedda sättet att lägga till ett eget tjänstekonto.
+    FOR r IN
+        WITH RECURSIVE kedja (oid, vag) AS (
+            SELECT am.member, ARRAY[am.member::regrole::text]
+            FROM   pg_auth_members am
+            WHERE  am.roleid = 'hex_geoserver_roller'::regrole
+              AND  NOT EXISTS (SELECT 1 FROM public.hex_rolluppgifter hru
+                               WHERE hru.rollnamn = am.member::regrole::text)
+            UNION ALL
+            SELECT am.member, am.member::regrole::text || k.vag
+            FROM   pg_auth_members am
+            JOIN   kedja k ON am.roleid = k.oid
+        )
+        SELECT DISTINCT ON (k.oid)
+               inl.rolname AS s,
+               -- vag börjar med rollen själv och slutar med den direkta medlemmen.
+               array_to_string(k.vag[2:] || 'hex_geoserver_roller'::text, ' -> ') AS via
+        FROM   kedja k
+        JOIN   pg_roles inl ON inl.oid = k.oid
+        WHERE  cardinality(k.vag) > 1
+          AND  inl.rolcanlogin
+        ORDER BY k.oid, cardinality(k.vag)
+    LOOP
+        schema_namn  := '-';
+        tabell_namn  := r.s;
+        trigger_namn := 'hex_geoserver_roller (rollmedlemskap)';
+        atgard := format(
+            'VARNING: inloggningsrollen är indirekt medlem i hex_geoserver_roller via %s '
+            '– pg_hba.conf-rader för +hex_geoserver_roller matchar den',
+            r.via);
+        RAISE WARNING '[hex_underhall] %: %', r.s, atgard;
         RETURN NEXT;
     END LOOP;
 

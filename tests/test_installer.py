@@ -590,6 +590,31 @@ class TestUnderhallUtskrift(unittest.TestCase):
         self.assertIn("1 åtgärd(er) genomförda.", utskrift)
         self.assertNotIn("Inga åtgärder", utskrift)
 
+    def test_varningsrader_lamnas_tillbaka_som_varning(self):
+        """'VARNING:'-rader är inga genomförda åtgärder utan lämnas tillbaka.
+
+        Underhållet rapporterar t.ex. ett medlemskap i ett tjänstekonto som
+        bara en superanvändare kan återkalla. Installern ska upprepa det sist
+        i stället för att lista det med ✓ bland åtgärderna.
+        """
+        rader = [
+            ("-", "gs_r_sk1_kba_x", "hex_geoserver_roller (rollmedlemskap)",
+             "VARNING: gis_admin är medlem i tjänstekontot"),
+            ("-", "gs_w_sk1_kba_x", "hex_geoserver_roller (rollmedlemskap)",
+             "medlem borttagen ur tjänstekontot: gis_admin"),
+        ]
+        utskrift = io.StringIO()
+        with redirect_stdout(utskrift):
+            fel = install_hex.kor_underhall(self._Markor(rader), self._Anslutning())
+        self.assertIsNotNone(fel)
+        self.assertIn("gs_r_sk1_kba_x → hex_geoserver_roller (rollmedlemskap): "
+                      "gis_admin är medlem i tjänstekontot", fel)
+        self.assertNotIn("VARNING:", fel)
+        self.assertNotIn("gs_w_sk1_kba_x", fel)
+        self.assertIn("✓ gs_w_sk1_kba_x → hex_geoserver_roller (rollmedlemskap) "
+                      "(medlem borttagen ur tjänstekontot: gis_admin)", utskrift.getvalue())
+        self.assertIn("1 åtgärd(er) genomförda.", utskrift.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

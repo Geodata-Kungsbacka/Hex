@@ -762,7 +762,8 @@ UNDERHALL_OFORANDRAD = frozenset({
 def kor_underhall(cur, conn) -> str | None:
     """Kör hex_underhall() och skriver ut vad den åtgärdade.
 
-    Returnerar en varningstext om körningen misslyckades, annars None.
+    Returnerar en varningstext om körningen misslyckades eller rapporterade
+    rader vars atgard börjar med 'VARNING:', annars None.
     Anropas både efter installation och efter att en uppgradering lagt
     tillbaka inställningarna — hex_underhall() bygger bland annat
     hex_ta_bort_dummy-triggern ur hex_dummy_geometrier, som är tom fram tills
@@ -786,9 +787,18 @@ def kor_underhall(cur, conn) -> str | None:
     # GeoServer-notifieringen skickas vid varje körning (lyssnaren är
     # idempotent) och är ingen reparation. Den sammanfattas på en rad.
     notifierade = [s for s, t, tr, a in rows if tr == "geoserver_notifiering"]
+    # Rader som underhållet inte kunde åtgärda (t.ex. ett medlemskap i ett
+    # tjänstekonto som bara en superanvändare kan återkalla) skrivs inte som
+    # genomförda åtgärder utan lämnas tillbaka som varning, så att de upprepas
+    # sist i installerns utskrift.
+    varningsrader = [
+        (s, t, tr, a) for s, t, tr, a in rows
+        if a.startswith("VARNING:")
+    ]
     created = [
         (s, t, tr, a) for s, t, tr, a in rows
         if a not in UNDERHALL_OFORANDRAD and tr != "geoserver_notifiering"
+        and not a.startswith("VARNING:")
     ]
     if created:
         for s, t, tr, a in created:
@@ -799,6 +809,11 @@ def kor_underhall(cur, conn) -> str | None:
         print("  Inga åtgärder behövdes.")
     if notifierade:
         print(f"  GeoServer-notifiering skickad för {len(notifierade)} schema(n).")
+    if varningsrader:
+        return "Underhållet rapporterade varningar:\n" + "\n".join(
+            f"{s + '.' if s and s != '-' else ''}{t} → {tr}: {a.removeprefix('VARNING: ')}"
+            for s, t, tr, a in varningsrader
+        )
     return None
 
 
