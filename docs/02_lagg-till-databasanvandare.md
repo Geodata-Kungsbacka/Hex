@@ -41,8 +41,52 @@ säkerhetsnivå — alla fyra mallarna har `schema_uttryck = 'IS NOT NULL'`:
 > `src/sql/03_functions/04_utility/hex_tillampa_grupprattigheter.sql`.
 
 `gs_r_<schema>`/`gs_w_<schema>` är systemkonton avsedda för GeoServer och
-ska normalt **inte** tilldelas till personers AD-konton — tilldela
-`r_<schema>`/`w_<schema>` till användare och grupper istället.
+ska **aldrig** tilldelas till personers AD-konton eller grupper — tilldela
+`r_<schema>`/`w_<schema>` till användare och grupper istället. Det ger samma
+rättigheter, eftersom tjänstekontona ärver sina från just de rollerna.
+
+### Tjänstekontona får aldrig ha medlemmar
+
+Tjänstekontona ligger i `hex_geoserver_roller`, och `+hex_geoserver_roller` i
+`pg_hba.conf` matchar även **indirekta** medlemmar. Blir en person eller grupp
+medlem i ett `gs_`-konto blir den alltså medlem i gruppen. `pg_hba.conf` läses
+uppifrån och första matchande rad gäller, så ligger raden för
+`+hex_geoserver_roller` (lösenord) före raden som autentiserar personer (t.ex.
+`sspi`) kräver servern lösenord av dem – AD-användarna blir utelåsta med
+`fe_sendauth: no password supplied`.
+
+Medlemskapet kan uppstå utan att någon skrivit `GRANT`: på PostgreSQL 16+ får
+en roll med `CREATEROLE` som **inte** är superanvändare automatiskt
+`ADMIN OPTION` på varje roll den skapar. Skapar `gis_admin` ett tjänstekonto
+för hand blir alla medlemmar i `gis_admin` indirekta medlemmar i
+`hex_geoserver_roller`. Skapa därför aldrig `gs_`-konton som ägarrollen.
+
+Skydd i Hex:
+
+- `hex_underhall()` tar bort medlemskap i tjänstekontona när den körs som
+  superanvändare (installern gör det vid varje `--upgrade`). Körs den av
+  ägarrollen rapporteras de som `VARNING:` med `REVOKE`-satsen som behövs.
+- `hex_underhall()` varnar för andra inloggningsroller som är indirekta
+  medlemmar i gruppen, men tar inte bort dem.
+- `hex_tillampa_grupprattigheter()` vägrar dela ut tjänstekonton.
+
+Kontrollera vilka som matchas av `+hex_geoserver_roller`:
+
+```sql
+WITH RECURSIVE m AS (
+  SELECT member FROM pg_auth_members
+  WHERE roleid = 'hex_geoserver_roller'::regrole
+  UNION
+  SELECT am.member FROM pg_auth_members am JOIN m ON am.roleid = m.member
+)
+SELECT r.rolname, r.rolcanlogin FROM m JOIN pg_roles r ON r.oid = m.member
+ORDER BY 1;
+```
+
+Bara `gs_`-konton (och egna tjänstekonton du lagt in med avsikt) ska stå där.
+Ett säkert skydd utöver detta är att lägga raden som autentiserar personer
+**före** raden för `+hex_geoserver_roller` i `pg_hba.conf`, se
+[SETUP.md](../src/geoserver/SETUP.md#pg_hbaconf--tillåt-anslutningar).
 
 En ny användare skapas som en PostgreSQL-inloggningsroll och placeras sedan
 i relevant grupproll (`r_<schema>` och/eller `w_<schema>`).

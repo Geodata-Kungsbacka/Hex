@@ -377,6 +377,17 @@ host  geodata_sk0  +hex_geoserver_roller  127.0.0.1/32  scram-sha-256
 
 Det är upp till DBA:n att bestämma lämpligt scope (vilka databaser, vilken
 adress/CIDR, vilken autentiseringsmetod) utifrån organisationens säkerhetspolicy.
+
+> **Ordningen spelar roll.** `pg_hba.conf` läses uppifrån och första matchande
+> rad gäller, och `+hex_geoserver_roller` matchar även **indirekta** medlemmar.
+> Blir en person medlem i ett `gs_`-konto – eller i en roll som i sin tur är
+> det, t.ex. ägarrollen – matchas personen av raden ovan och servern kräver
+> lösenord (`fe_sendauth: no password supplied`). Lägg därför raden som
+> autentiserar personer (t.ex. `sspi` eller `gss`) **före** raden för
+> `+hex_geoserver_roller` när de gäller samma adresser, eller avgränsa
+> raderna så att de inte överlappar. Gäller även en `@fil` som listar
+> `+hex_geoserver_roller`. Se
+> [docs/02](../../docs/02_lagg-till-databasanvandare.md#tjänstekontona-får-aldrig-ha-medlemmar).
 Ladda om konfigurationen utan omstart:
 
 ```sql

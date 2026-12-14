@@ -17,6 +17,10 @@ AS $BODY$
  * beviljar Hex-schemaroller till AD-synkade grupproller.
  *
  * Kontrollerar att båda roller existerar i pg_roles innan GRANT genomförs.
+ * Rader som pekar på ett tjänstekonto (LOGIN-roll, kan_logga_in=true i
+ * hex_rolluppgifter eller medlem i hex_geoserver_roller) avvisas med WARNING
+ * och räknas som fel: AD-gruppen skulle annars bli indirekt medlem i
+ * hex_geoserver_roller och matchas av pg_hba.conf-raden för gruppen.
  * Loggar (via RAISE NOTICE) varje beviljad och hoppats-över rad med orsak.
  * Idempotent – kan köras upprepade gånger utan biverkningar.
  *
@@ -74,6 +78,25 @@ BEGIN
             CONTINUE;
         END IF;
 
+        -- Vägra tjänstekonton. Funktionen delar ut behörighetsgrupper (r_/w_)
+        -- till AD-grupper. Ett tjänstekonto (gs_*) ligger i hex_geoserver_roller,
+        -- så hela AD-gruppen skulle bli indirekt medlem där, och pg_hba.conf-
+        -- raden för +hex_geoserver_roller börjar matcha – och kräva lösenord av –
+        -- gruppens användare. Samma rättigheter fås via rollen kontot ärver från.
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r.hex_roll AND rolcanlogin)
+           OR EXISTS (SELECT 1 FROM public.hex_rolluppgifter
+                      WHERE rollnamn = r.hex_roll AND kan_logga_in)
+           OR r.hex_roll = 'hex_geoserver_roller'
+           OR pg_has_role(r.hex_roll, 'hex_geoserver_roller', 'MEMBER')
+        THEN
+            RAISE WARNING '[hex_tillampa_grupprattigheter] Rad % avvisad: "%" är ett tjänstekonto '
+                          'eller medlem i hex_geoserver_roller och får inte delas ut till "%". '
+                          'Mappa mot behörighetsgruppen (r_/w_) i stället.',
+                r.id, r.hex_roll, r.ad_grupproll;
+            v_fel := v_fel + 1;
+            CONTINUE;
+        END IF;
+
         -- Bevilja Hex-schemarollen till AD-grupproll
         BEGIN
             EXECUTE format('GRANT %I TO %I', r.hex_roll, r.ad_grupproll);
@@ -111,5 +134,7 @@ $$;
 COMMENT ON FUNCTION public.hex_tillampa_grupprattigheter()
     IS 'Applicerar mappningar i hex_grupprattigheter: beviljar Hex-schemaroller till
      AD-synkade grupproller. Kontrollerar att båda roller existerar i pg_roles.
+     Avvisar tjänstekonton (gs_*, LOGIN-roller och medlemmar i hex_geoserver_roller)
+     med WARNING och räknar dem som fel.
      Idempotent – kan köras upprepade gånger. Returnerar sammanfattningsrad.
      Anropas manuellt av DBA: SELECT * FROM hex_tillampa_grupprattigheter();';

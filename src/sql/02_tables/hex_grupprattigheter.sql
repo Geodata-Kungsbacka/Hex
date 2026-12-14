@@ -35,7 +35,9 @@ COMMENT ON TABLE public.hex_grupprattigheter IS
 COMMENT ON COLUMN public.hex_grupprattigheter.ad_grupproll IS
     'AD-synkad NOLOGIN-grupproll i PostgreSQL (t.ex. karttjanst_gis).';
 COMMENT ON COLUMN public.hex_grupprattigheter.hex_roll IS
-    'Hex-schemaroll som ska beviljas till ad_grupproll (t.ex. r_sk1_global).';
+    'Hex-schemaroll som ska beviljas till ad_grupproll (t.ex. r_sk1_global). '
+    'Ska vara en behörighetsgrupp (r_/w_), aldrig ett tjänstekonto (gs_*) – '
+    'hex_tillampa_grupprattigheter() avvisar sådana rader.';
 COMMENT ON COLUMN public.hex_grupprattigheter.beskrivning IS
     'Valfri DBA-anteckning om varför mappningen finns.';
 
