@@ -66,23 +66,6 @@ jobs:
             fi
           done < <(grep -rl 'SECURITY DEFINER' src/sql/)
           exit $fel
-      - name: 4. set_client_encoding efter varje psycopg2.connect() i installern
-        run: |
-          python3 - <<'PY'
-          import sys
-          rader = open('install_hex.py', encoding='utf-8').read().splitlines()
-          fel = 0
-          for i, rad in enumerate(rader):
-              kod = rad.split('#', 1)[0]
-              if 'psycopg2.connect(' not in kod:
-                  continue
-              nasta = next((r for r in rader[i + 1:] if r.strip()), '')
-              if 'set_client_encoding' not in nasta:
-                  print(f"::error file=install_hex.py,line={i + 1}::"
-                        "psycopg2.connect() följs inte av conn.set_client_encoding('UTF8')")
-                  fel = 1
-          sys.exit(fel)
-          PY
 
   namnkonvention:
     runs-on: ubuntu-latest

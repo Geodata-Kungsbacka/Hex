@@ -39,7 +39,7 @@ Regler:
 
 Kör de här kontrollerna mot `src/sql/` när du granskar SQL-ändringar.
 
-Kontroll 1–4 körs också automatiskt i CI (`.github/workflows/test_statisk.yml`,
+Kontroll 1–3 körs också automatiskt i CI (`.github/workflows/test_statisk.yml`,
 jobbet `sql-checklista`). Ändras en kontroll här ska steget där följa med.
 
 ### 1. Ogiltiga `format()`-specifierare i PostgreSQL
@@ -97,23 +97,41 @@ Låsningen förutsätter att `public` inte är skrivbart för otrodda roller. De
 
 ---
 
-### 4. Icke-ASCII-tecken i lagrade SQL-strängar (teckenkodningsfälla)
+### 4. Klientkodning på Python-anslutningar
 
-SQL-filer med icke-ASCII-tecken (svenska å/ä/ö m.fl.) i **lagrade** strängvärden — dvs. i `COMMENT ON`, `INSERT INTO` eller liknande — kan ge mojibake (`fÃ¶r` istället för `för`) om klientkodningen inte är tillförlitligt satt till UTF-8.
+Python-koden skickar och tar emot svenska tecken: installern kör SQL-filer med
+å/ä/ö i lagrade strängar (`COMMENT ON`, `INSERT INTO`), och lyssnaren läser
+schema- och rollnamn. Varje `psycopg2.connect()` ska därför ange UTF-8
+explicit. Båda formerna fungerar och är likvärdiga:
 
-**Riskfyllt mönster:** `client_encoding='UTF8'` som argument till `psycopg2.connect()` ber libpq om rätt kodning på protokollnivå, men uppdaterar **inte** psycopg2:s eget Python-sidiga kodningstillstånd på ett tillförlitligt sätt.
-
-**Rätt åtgärd:** Anropa `conn.set_client_encoding('UTF8')` explicit efter anslutning.
-
-```bash
-# Verifiera att set_client_encoding anropas efter varje connect() i Python-installatörer
-grep -n "psycopg2.connect\|set_client_encoding" install_hex.py
-
-# Hitta SQL-filer med icke-ASCII i COMMENT ON-rader
-grep -rPn 'COMMENT\s+ON\s+.*[^\x00-\x7F]' src/sql/
+```python
+conn = psycopg2.connect(..., client_encoding='UTF8')
+# eller
+conn = psycopg2.connect(...)
+conn.set_client_encoding('UTF8')
 ```
 
-**Åtgärd:** Se till att `conn.set_client_encoding('UTF8')` anropas i installatören innan SQL körs. Förlita dig **inte** enbart på `client_encoding='UTF8'` i argumenten till `psycopg2.connect()`. Anropet finns redan på plats i `install_hex.py` — kontrollen ovan är till för att fånga regressioner.
+psycopg2 läser serverns `client_encoding` direkt efter anslutning och ställer
+in sin egen kodning efter den, så argumentet till `connect()` räcker. (Tidigare
+stod här att det inte gjorde det. Det påståendet höll inte vid test med
+psycopg2 2.9 mot databaser i UTF8, LATIN1 och WIN1252.)
+
+Det som faktiskt går fel är att **utelämna** kodningen. Då ärvs den från
+`PGCLIENTENCODING` eller databasens kodning, och i en miljö med t.ex.
+`SQL_ASCII` avbryts körningen med `UnicodeEncodeError`.
+
+Mojibake (`fÃ¶r` i stället för `för`) i databasen uppstår typiskt när en
+UTF-8-fil körs med en annan klientkodning, t.ex. via psql eller pgAdmin på
+Windows med WIN1252. Kör SQL-filerna genom installern, inte för hand.
+
+Kontrollen körs inte i CI. Lyssnarens anslutningar täcks av
+`tests/test_client_encoding.py`.
+
+```bash
+# Varje connect( ska följas av en client_encoding-rad inom samma anrop
+# eller direkt efter det
+grep -rn "psycopg2.connect(\|client_encoding" --include=*.py install_hex.py src/ .github/
+```
 
 ---
 
